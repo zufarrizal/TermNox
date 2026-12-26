@@ -1,0 +1,90 @@
+name: Release Windows
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Detect signing configuration
+        id: sign
+        shell: pwsh
+        env:
+          KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:KEY)) {
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          } else {
+            "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          }
+
+      - name: Build and publish signed release
+        if: steps.sign.outputs.enabled == 'true'
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          tagName: v__VERSION__
+          releaseName: 'TermNox v__VERSION__'
+          releaseBody: 'See CHANGELOG.md for details. Includes rebuilt local PTY, SSH terminal streaming, and xterm.js terminal improvements.'
+          releaseDraft: false
+          prerelease: false
+          uploadUpdaterJson: true
+
+      - name: Build unsigned Windows artifacts
+        if: steps.sign.outputs.enabled == 'false'
+        shell: pwsh
+        run: |
+          $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-unsigned.json"
+          '{"bundle":{"createUpdaterArtifacts":false}}' | Set-Content -Path $cfgPath -Encoding utf8
+          npx tauri build --config $cfgPath
+
+      - name: Publish unsigned pre-release
+        if: steps.sign.outputs.enabled == 'false'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $conf = Get-Content -Path "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+          $version = $conf.version
+          $tag = "v$version"
+          $assets = @()
+          $exe = "src-tauri/target/release/termnox.exe"
+          if (Test-Path $exe) { $assets += $exe }
+          Get-ChildItem -Path "src-tauri/target/release/bundle/nsis" -Filter "*-setup.exe" -ErrorAction SilentlyContinue | ForEach-Object { $assets += $_.FullName }
+          Get-ChildItem -Path "src-tauri/target/release/bundle/msi" -Filter "*.msi" -ErrorAction SilentlyContinue | ForEach-Object { $assets += $_.FullName }
+          if ($assets.Count -eq 0) {
+            throw "No built Windows artifacts found."
+          }
+          $notes = "Manual download build for TermNox $tag (published as pre-release because TAURI_SIGNING_PRIVATE_KEY is not configured in GitHub Actions secrets, keeping v0.5.0 as Latest for in-app auto-updater compatibility).`n`nIncludes rebuilt local PTY, SSH terminal streaming, and xterm.js terminal improvements."
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $assets --clobber
+          } else {
+            gh release create $tag $assets --title "TermNox $tag" --notes $notes --prerelease
+          }

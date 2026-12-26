@@ -1,6 +1,6 @@
 [package]
 name = "termnox"
-version = "0.5.0"
+version = "0.5.1"
 description = "TermNox SSH, SFTP & Terminal Client"
 authors = ["you"]
 edition = "2024"
