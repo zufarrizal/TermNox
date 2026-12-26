@@ -23,17 +23,20 @@ pub struct SshManager {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SshDataPayload {
+struct TerminalDataPayload {
     session_id: String,
+    kind: &'static str,
     data_b64: String,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct SshStatusPayload {
+struct TerminalStatusPayload {
     session_id: String,
+    kind: &'static str,
     status: String,
     message: Option<String>,
+    exit_code: Option<u32>,
 }
 
 pub(crate) struct ClientHandler {
@@ -184,25 +187,44 @@ pub(crate) async fn connect_authenticated_session(
     connect_authenticated_session_with_hosts(app, host, &[]).await
 }
 
-fn emit_status(app: &AppHandle, session_id: &str, status: &str, message: Option<String>) {
+const SSH_BATCH_FLUSH_BYTES: usize = 32 * 1024;
+const SSH_BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(4);
+
+fn emit_status(
+    app: &AppHandle,
+    session_id: &str,
+    status: &str,
+    message: Option<String>,
+    exit_code: Option<u32>,
+) {
     let _ = app.emit(
-        "ssh-status",
-        SshStatusPayload {
+        "terminal-status",
+        TerminalStatusPayload {
             session_id: session_id.to_string(),
+            kind: "ssh",
             status: status.to_string(),
             message,
+            exit_code,
         },
     );
 }
 
 fn emit_data(app: &AppHandle, session_id: &str, bytes: &[u8]) {
     let _ = app.emit(
-        "ssh-data",
-        SshDataPayload {
+        "terminal-data",
+        TerminalDataPayload {
             session_id: session_id.to_string(),
+            kind: "ssh",
             data_b64: B64.encode(bytes),
         },
     );
+}
+
+fn flush_ssh_batch(app: &AppHandle, session_id: &str, out_buf: &mut Vec<u8>) {
+    if !out_buf.is_empty() {
+        emit_data(app, session_id, out_buf);
+        out_buf.clear();
+    }
 }
 
 async fn run_ssh_session(
@@ -218,7 +240,7 @@ async fn run_ssh_session(
     let session = match connect_authenticated_session_with_hosts(&app, &host, &all_hosts).await {
         Ok(s) => s,
         Err(msg) => {
-            emit_status(&app, &session_id, "error", Some(msg));
+            emit_status(&app, &session_id, "error", Some(msg), None);
             sessions.lock().await.remove(&session_id);
             return;
         }
@@ -232,6 +254,7 @@ async fn run_ssh_session(
                 &session_id,
                 "error",
                 Some(format!("Channel open failed: {e}")),
+                None,
             );
             sessions.lock().await.remove(&session_id);
             return;
@@ -239,21 +262,21 @@ async fn run_ssh_session(
     };
 
     if let Err(e) = channel
-        .request_pty(false, "xterm-256color", cols.max(20), rows.max(5), 0, 0, &[])
+        .request_pty(true, "xterm-256color", cols.max(2), rows.max(2), 0, 0, &[])
         .await
     {
-        emit_status(&app, &session_id, "error", Some(format!("PTY error: {e}")));
+        emit_status(&app, &session_id, "error", Some(format!("PTY error: {e}")), None);
         sessions.lock().await.remove(&session_id);
         return;
     }
 
-    if let Err(e) = channel.request_shell(false).await {
-        emit_status(&app, &session_id, "error", Some(format!("Shell error: {e}")));
+    if let Err(e) = channel.request_shell(true).await {
+        emit_status(&app, &session_id, "error", Some(format!("Shell error: {e}")), None);
         sessions.lock().await.remove(&session_id);
         return;
     }
 
-    emit_status(&app, &session_id, "connected", None);
+    emit_status(&app, &session_id, "connected", None, None);
 
     if let Some(startup) = host
         .startup_command
@@ -261,9 +284,15 @@ async fn run_ssh_session(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let cmd_bytes = format!("{startup}\n");
+        let normalized = startup.replace("\r\n", "\r").replace('\n', "\r");
+        let cmd_bytes = format!("{normalized}\r");
         let _ = channel.data(cmd_bytes.as_bytes()).await;
     }
+
+    let mut out_buf = Vec::with_capacity(SSH_BATCH_FLUSH_BYTES);
+    let mut flush_timer: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+    let mut exit_code: Option<u32> = None;
+    let mut exit_message: Option<String> = None;
 
     loop {
         tokio::select! {
@@ -275,7 +304,7 @@ async fn run_ssh_session(
                         }
                     }
                     Some(SshCommand::Resize { cols, rows }) => {
-                        let _ = channel.window_change(cols.max(20), rows.max(5), 0, 0).await;
+                        let _ = channel.window_change(cols.max(2), rows.max(2), 0, 0).await;
                     }
                     Some(SshCommand::Close) | None => {
                         let _ = channel.eof().await;
@@ -286,11 +315,25 @@ async fn run_ssh_session(
             }
             msg = channel.wait() => {
                 match msg {
-                    Some(ChannelMsg::Data { ref data }) => {
-                        emit_data(&app, &session_id, data);
+                    Some(ChannelMsg::Data { ref data }) | Some(ChannelMsg::ExtendedData { ref data, .. }) => {
+                        out_buf.extend_from_slice(data);
+                        if out_buf.len() >= SSH_BATCH_FLUSH_BYTES {
+                            flush_ssh_batch(&app, &session_id, &mut out_buf);
+                            flush_timer = None;
+                        } else if flush_timer.is_none() {
+                            flush_timer = Some(Box::pin(tokio::time::sleep(SSH_BATCH_WINDOW)));
+                        }
                     }
-                    Some(ChannelMsg::ExtendedData { ref data, .. }) => {
-                        emit_data(&app, &session_id, data);
+                    Some(ChannelMsg::ExitStatus { exit_status }) => {
+                        exit_code = Some(exit_status);
+                    }
+                    Some(ChannelMsg::ExitSignal { signal_name, error_message, .. }) => {
+                        let detail = if error_message.trim().is_empty() {
+                            format!("Terminated by signal {signal_name:?}")
+                        } else {
+                            format!("Terminated by signal {signal_name:?}: {}", error_message.trim())
+                        };
+                        exit_message = Some(detail);
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
                         break;
@@ -298,11 +341,22 @@ async fn run_ssh_session(
                     _ => {}
                 }
             }
+            _ = async {
+                if let Some(sleep) = flush_timer.as_mut() {
+                    sleep.await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                flush_ssh_batch(&app, &session_id, &mut out_buf);
+                flush_timer = None;
+            }
         }
     }
 
+    flush_ssh_batch(&app, &session_id, &mut out_buf);
     sessions.lock().await.remove(&session_id);
-    emit_status(&app, &session_id, "closed", None);
+    emit_status(&app, &session_id, "closed", exit_message, exit_code);
 }
 
 #[tauri::command]
@@ -327,7 +381,7 @@ pub async fn connect_ssh(
         .ok_or_else(|| "Host not found in vault.".to_string())?;
 
     let session_id = Uuid::new_v4().to_string();
-    let (tx, rx) = mpsc::channel::<SshCommand>(64);
+    let (tx, rx) = mpsc::channel::<SshCommand>(256);
     state
         .sessions
         .lock()

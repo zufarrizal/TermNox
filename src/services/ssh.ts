@@ -3,15 +3,17 @@ import { listen } from "@tauri-apps/api/event";
 import type {
   HostKeyPromptPayload,
   KnownHostEntry,
-  SshDataPayload,
-  SshStatusPayload,
+  TerminalDataPayload,
+  TerminalStatusPayload,
 } from "../types/ssh";
 
 export function encodeBase64Utf8(text: string): string {
   const bytes = new TextEncoder().encode(text);
+  const chunkSize = 0x8000;
   let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
   }
   return btoa(binary);
 }
@@ -104,9 +106,10 @@ export async function listLocalShells(): Promise<LocalShellProfile[]> {
 export async function connectLocalShell(
   cols: number,
   rows: number,
-  shellId?: string
+  shellId?: string,
+  cwd?: string
 ): Promise<string> {
-  return invoke<string>("connect_local_shell", { cols, rows, shellId });
+  return invoke<string>("connect_local_shell", { cols, rows, shellId, cwd });
 }
 
 export async function writeLocalShell(
@@ -131,12 +134,18 @@ export async function closeLocalShell(sessionId: string): Promise<void> {
   return invoke<void>("close_local_shell", { sessionId });
 }
 
-export function onSshData(handler: (payload: SshDataPayload) => void) {
-  return listen<SshDataPayload>("ssh-data", (event) => handler(event.payload));
+export function onTerminalData(
+  handler: (payload: TerminalDataPayload) => void
+) {
+  return listen<TerminalDataPayload>("terminal-data", (event) =>
+    handler(event.payload)
+  );
 }
 
-export function onSshStatus(handler: (payload: SshStatusPayload) => void) {
-  return listen<SshStatusPayload>("ssh-status", (event) =>
+export function onTerminalStatus(
+  handler: (payload: TerminalStatusPayload) => void
+) {
+  return listen<TerminalStatusPayload>("terminal-status", (event) =>
     handler(event.payload)
   );
 }

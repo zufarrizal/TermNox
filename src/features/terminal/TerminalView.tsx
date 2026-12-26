@@ -37,8 +37,10 @@ import {
   TERMINAL_THEMES,
   TerminalPane,
   type TerminalSearchHandle,
+  type TerminalSize,
 } from "./TerminalPane";
 import { TerminalSftpDrawer } from "./TerminalSftpDrawer";
+import { formatExitMessage, resolveSecondaryTabId } from "./terminalUtils";
 
 interface TerminalViewProps {
   tabs: SshSessionTab[];
@@ -49,7 +51,12 @@ interface TerminalViewProps {
   onSelectTab: (tabId: string) => void;
   onCloseTab: (tabId: string) => void;
   onReconnectTab: (tabId: string) => void;
-  onOpenLocalShell: (shellId?: string, shellLabel?: string) => void;
+  onOpenLocalShell: (
+    shellId?: string,
+    shellLabel?: string,
+    size?: TerminalSize
+  ) => void;
+  onUpdateTabTitle?: (tabId: string, title: string) => void;
   onBroadcastInput: (data: string) => void;
   registerWriter: (
     sessionId: string,
@@ -67,6 +74,7 @@ export function TerminalView({
   onCloseTab,
   onReconnectTab,
   onOpenLocalShell,
+  onUpdateTabTitle,
   onBroadcastInput,
   registerWriter,
 }: TerminalViewProps) {
@@ -74,6 +82,8 @@ export function TerminalView({
     "single" | "vertical" | "horizontal"
   >("single");
   const [splitRatio, setSplitRatio] = useState(50);
+  const [secondaryTabId, setSecondaryTabId] = useState<string | null>(null);
+  const [focusedPaneId, setFocusedPaneId] = useState<string | null>(null);
   const [sftpDrawerOpen, setSftpDrawerOpen] = useState(false);
   const [cwdByTab, setCwdByTab] = useState<Record<string, string>>({});
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
@@ -87,6 +97,9 @@ export function TerminalView({
   const [shells, setShells] = useState<LocalShellProfile[]>([]);
   const searchHandlesRef = useRef<Map<string, TerminalSearchHandle>>(new Map());
   const logReadersRef = useRef<Map<string, () => string>>(new Map());
+  const sizeGettersRef = useRef<Map<string, () => TerminalSize | null>>(
+    new Map()
+  );
   const autoRetriedRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
@@ -170,7 +183,43 @@ export function TerminalView({
     []
   );
 
+  const registerSizeGetter = useCallback(
+    (tabId: string, getter: () => TerminalSize | null) => {
+      sizeGettersRef.current.set(tabId, getter);
+      return () => {
+        sizeGettersRef.current.delete(tabId);
+      };
+    },
+    []
+  );
+
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? tabs[0];
+  const resolvedSecondaryId =
+    splitLayout !== "single" && activeTab
+      ? resolveSecondaryTabId(tabs, activeTab.tabId, secondaryTabId)
+      : null;
+  const secondaryTab = resolvedSecondaryId
+    ? tabs.find((t) => t.tabId === resolvedSecondaryId) ?? null
+    : null;
+  const focusedTabId =
+    focusedPaneId &&
+    (focusedPaneId === activeTab?.tabId ||
+      focusedPaneId === secondaryTab?.tabId)
+      ? focusedPaneId
+      : activeTab?.tabId ?? null;
+  const openLocalWithSize = (shellId?: string, shellLabel?: string) => {
+    const measured = activeTab
+      ? sizeGettersRef.current.get(activeTab.tabId)?.() ?? undefined
+      : undefined;
+    onOpenLocalShell(shellId, shellLabel, measured);
+  };
+
+  useEffect(() => {
+    if (splitLayout !== "single" && resolvedSecondaryId !== secondaryTabId) {
+      setSecondaryTabId(resolvedSecondaryId);
+    }
+  }, [splitLayout, resolvedSecondaryId, secondaryTabId]);
+
   const activeHostId = activeTab?.kind === "ssh" ? activeTab.hostId : "";
   const activeConnected = activeTab?.status === "connected";
 
@@ -209,7 +258,7 @@ export function TerminalView({
         <CardHeader className="flex flex-row items-center justify-between">
           <CardTitle>Terminal</CardTitle>
           <div className="flex items-center gap-1">
-            <Button size="sm" onClick={() => onOpenLocalShell()}>
+            <Button size="sm" onClick={() => openLocalWithSize()}>
               <Plus className="size-4" />
               Local Shell
             </Button>
@@ -229,7 +278,7 @@ export function TerminalView({
                   {shells.map((sh) => (
                     <DropdownMenuItem
                       key={sh.id}
-                      onClick={() => onOpenLocalShell(sh.id, sh.label)}
+                      onClick={() => openLocalWithSize(sh.id, sh.label)}
                     >
                       {sh.label}
                     </DropdownMenuItem>
@@ -248,11 +297,6 @@ export function TerminalView({
       </Card>
     );
   }
-
-  const secondaryTab =
-    splitLayout !== "single" && tabs.length > 1
-      ? tabs.find((t) => t.tabId !== activeTab.tabId) ?? null
-      : null;
 
   const startSplitResize = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -309,7 +353,11 @@ export function TerminalView({
                     ? "bg-background text-foreground font-medium"
                     : "text-muted-foreground hover:bg-muted"
                 }`}
-                onClick={() => onSelectTab(tab.tabId)}
+                title={tab.title || tab.endpoint}
+                onClick={() => {
+                  onSelectTab(tab.tabId);
+                  setFocusedPaneId(tab.tabId);
+                }}
                 role="tab"
                 aria-selected={isActive}
               >
@@ -322,9 +370,13 @@ export function TerminalView({
                         : "secondary"
                   }
                 >
-                  {tab.status}
+                  {tab.status === "closed" && typeof tab.exitCode === "number"
+                    ? `exit ${tab.exitCode}`
+                    : tab.status}
                 </Badge>
-                <span>{tab.label}</span>
+                <span className="max-w-44 truncate">
+                  {tab.label}
+                </span>
                 <Button
                   size="icon-xs"
                   variant="ghost"
@@ -343,7 +395,7 @@ export function TerminalView({
             size="icon-xs"
             variant="ghost"
             className="mx-1"
-            onClick={() => onOpenLocalShell()}
+            onClick={() => openLocalWithSize()}
             aria-label="New local shell tab"
           >
             <TerminalIcon className="size-3.5" />
@@ -364,7 +416,7 @@ export function TerminalView({
                 {shells.map((sh) => (
                   <DropdownMenuItem
                     key={sh.id}
-                    onClick={() => onOpenLocalShell(sh.id, sh.label)}
+                    onClick={() => openLocalWithSize(sh.id, sh.label)}
                   >
                     {sh.label}
                   </DropdownMenuItem>
@@ -553,19 +605,22 @@ export function TerminalView({
           <span>
             {activeTab.status === "connecting"
               ? `Connecting to ${activeTab.endpoint}...`
-              : activeTab.errorMessage || `Session ${activeTab.status}.`}
+              : formatExitMessage(
+                  activeTab.kind,
+                  activeTab.exitCode,
+                  activeTab.errorMessage
+                )}
           </span>
-          {activeTab.kind === "ssh" &&
-            (activeTab.status === "closed" || activeTab.status === "error") && (
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => onReconnectTab(activeTab.tabId)}
-              >
-                <RotateCw className="size-3.5" />
-                Reconnect
-              </Button>
-            )}
+          {(activeTab.status === "closed" || activeTab.status === "error") && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onReconnectTab(activeTab.tabId)}
+            >
+              <RotateCw className="size-3.5" />
+              {activeTab.kind === "local" ? "Restart" : "Reconnect"}
+            </Button>
+          )}
         </div>
       )}
 
@@ -606,6 +661,8 @@ export function TerminalView({
                 sessionId={tab.sessionId}
                 sessionKind={tab.kind}
                 active={isViewActive && isVisible(tab.tabId)}
+                focused={tab.tabId === focusedTabId}
+                showFocusRing={Boolean(secondaryTab)}
                 fontSize={fontSize}
                 terminalTheme={terminalTheme}
                 broadcastMode={broadcastMode}
@@ -613,7 +670,10 @@ export function TerminalView({
                 registerWriter={registerWriter}
                 registerSearch={registerSearch}
                 registerLogReader={registerLogReader}
+                registerSizeGetter={registerSizeGetter}
                 onCwdChange={handleCwdChange}
+                onTitleChange={onUpdateTabTitle}
+                onActivatePane={setFocusedPaneId}
                 wrapperStyle={paneStyle}
               />
             );

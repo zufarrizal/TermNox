@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useRef, useState } from "react";
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from "react";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -21,32 +21,17 @@ import {
   writeLocalShell,
   writeSsh,
 } from "@/services/ssh";
-import type { TerminalThemeId } from "@/types/ssh";
-
-export function parseOscCwd(code: number, data: string): string | null {
-  if (code === 7) {
-    try {
-      const url = new URL(data.trim());
-      if (url.protocol !== "file:") return null;
-      let decoded = decodeURIComponent(url.pathname);
-      if (/^\/[A-Za-z]:/.test(decoded)) {
-        decoded = decoded.slice(1);
-      }
-      return decoded || null;
-    } catch {
-      return null;
-    }
-  }
-  if (code === 633 && data.startsWith("P;Cwd=")) {
-    const raw = data.slice("P;Cwd=".length).trim();
-    return raw || null;
-  }
-  return null;
-}
+import type { TerminalSessionKind, TerminalThemeId } from "@/types/ssh";
+import { clampContextMenuPosition, parseOscCwd } from "./terminalUtils";
 
 export interface TerminalSearchHandle {
   findNext: (term: string) => void;
   findPrevious: (term: string) => void;
+}
+
+export interface TerminalSize {
+  cols: number;
+  rows: number;
 }
 
 export const TERMINAL_THEMES: Record<TerminalThemeId, ITheme> = {
@@ -140,11 +125,16 @@ export const TERMINAL_THEMES: Record<TerminalThemeId, ITheme> = {
   },
 };
 
+const CONTEXT_MENU_WIDTH = 176;
+const CONTEXT_MENU_HEIGHT = 188;
+
 interface TerminalPaneProps {
   tabId: string;
   sessionId: string | null;
-  sessionKind: "ssh" | "local";
+  sessionKind: TerminalSessionKind;
   active: boolean;
+  focused?: boolean;
+  showFocusRing?: boolean;
   fontSize: number;
   terminalTheme: TerminalThemeId;
   broadcastMode: boolean;
@@ -155,7 +145,10 @@ interface TerminalPaneProps {
   ) => () => void;
   registerSearch: (tabId: string, handle: TerminalSearchHandle) => () => void;
   registerLogReader: (tabId: string, reader: () => string) => () => void;
+  registerSizeGetter?: (tabId: string, getter: () => TerminalSize | null) => () => void;
   onCwdChange?: (tabId: string, cwd: string) => void;
+  onTitleChange?: (tabId: string, title: string) => void;
+  onActivatePane?: (tabId: string) => void;
   wrapperStyle?: CSSProperties;
 }
 
@@ -164,6 +157,8 @@ export function TerminalPane({
   sessionId,
   sessionKind,
   active,
+  focused = false,
+  showFocusRing = false,
   fontSize,
   terminalTheme,
   broadcastMode,
@@ -171,57 +166,107 @@ export function TerminalPane({
   registerWriter,
   registerSearch,
   registerLogReader,
+  registerSizeGetter,
   onCwdChange,
+  onTitleChange,
+  onActivatePane,
   wrapperStyle,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const searchRef = useRef<SearchAddon | null>(null);
+  const rafRef = useRef<number | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
-  const kindRef = useRef<"ssh" | "local">(sessionKind);
+  const kindRef = useRef<TerminalSessionKind>(sessionKind);
+  const activeRef = useRef<boolean>(active);
   const broadcastRef = useRef<boolean>(broadcastMode);
   const onBroadcastRef = useRef(onBroadcastInput);
   const onCwdChangeRef = useRef(onCwdChange);
+  const onTitleChangeRef = useRef(onTitleChange);
+  const lastSentSizeRef = useRef<{
+    sessionId: string;
+    cols: number;
+    rows: number;
+  } | null>(null);
+
   const [pendingPaste, setPendingPaste] = useState<string | null>(null);
   const [pendingLink, setPendingLink] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<{
-    x: number;
-    y: number;
+    left: number;
+    top: number;
     hasSelection: boolean;
   } | null>(null);
 
   sessionIdRef.current = sessionId;
   kindRef.current = sessionKind;
+  activeRef.current = active;
   broadcastRef.current = broadcastMode;
   onBroadcastRef.current = onBroadcastInput;
   onCwdChangeRef.current = onCwdChange;
+  onTitleChangeRef.current = onTitleChange;
 
-  const sendTextToSession = (text: string) => {
-    if (!text) return;
-    if (broadcastRef.current) {
-      onBroadcastRef.current(text);
-      return;
-    }
+  const syncPtySize = useCallback((force = false) => {
+    const container = hostRef.current;
+    const term = termRef.current;
+    const fitAddon = fitRef.current;
+    if (!container || !term || !fitAddon || !activeRef.current) return;
+    if (container.clientWidth === 0 || container.clientHeight === 0) return;
+
+    fitAddon.fit();
     const sid = sessionIdRef.current;
     if (!sid) return;
-    if (kindRef.current === "local") {
-      void writeLocalShell(sid, text);
-    } else {
-      void writeSsh(sid, text);
-    }
-  };
 
-  const handlePasteText = (text: string) => {
-    if (!text) return;
-    if (/[\r\n]/.test(text)) {
-      setPendingPaste(text);
+    const cols = Math.max(2, term.cols);
+    const rows = Math.max(2, term.rows);
+    const prev = lastSentSizeRef.current;
+    if (!force && prev && prev.sessionId === sid && prev.cols === cols && prev.rows === rows) {
       return;
     }
-    sendTextToSession(text);
-  };
 
-  const copySelection = async () => {
+    lastSentSizeRef.current = { sessionId: sid, cols, rows };
+    if (kindRef.current === "local") {
+      void resizeLocalShell(sid, cols, rows);
+    } else {
+      void resizeSsh(sid, cols, rows);
+    }
+  }, []);
+
+  const scheduleFit = useCallback(
+    (force = false) => {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+      }
+      rafRef.current = window.requestAnimationFrame(() => {
+        rafRef.current = null;
+        syncPtySize(force);
+      });
+    },
+    [syncPtySize]
+  );
+
+  const pasteIntoTerminal = useCallback((text: string) => {
+    if (!text) return;
+    const term = termRef.current;
+    if (!term) return;
+    // xterm's paste() respects bracketed paste mode (\x1b[200~...\x1b[201~)
+    // and emits through term.onData so both normal and broadcast modes work identically.
+    term.paste(text);
+  }, []);
+
+  const handlePasteText = useCallback(
+    (text: string) => {
+      if (!text) return;
+      if (/[\r\n]/.test(text)) {
+        setPendingPaste(text);
+        return;
+      }
+      pasteIntoTerminal(text);
+    },
+    [pasteIntoTerminal]
+  );
+
+  const copySelection = useCallback(async () => {
     const selection = termRef.current?.getSelection();
     if (!selection) return;
     try {
@@ -230,25 +275,32 @@ export function TerminalPane({
     } catch (err) {
       toast.error(`Failed to copy: ${String(err)}`);
     }
-  };
+  }, []);
 
-  const pasteFromClipboard = async () => {
+  const pasteFromClipboard = useCallback(async () => {
     try {
       const text = await navigator.clipboard.readText();
       handlePasteText(text);
     } catch (err) {
       toast.error(`Clipboard paste failed: ${String(err)}`);
     }
-  };
+  }, [handlePasteText]);
 
   useEffect(() => {
     if (!contextMenu) return;
     const close = () => setContextMenu(null);
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") close();
+    };
     window.addEventListener("click", close);
     window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+    window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("click", close);
       window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
+      window.removeEventListener("keydown", onKeyDown);
     };
   }, [contextMenu]);
 
@@ -268,6 +320,10 @@ export function TerminalPane({
 
     const term = new Terminal({
       cursorBlink: true,
+      scrollback: 10000,
+      convertEol: false,
+      macOptionIsMeta: true,
+      rightClickSelectsWord: false,
       fontFamily:
         "'Cascadia Mono', 'Cascadia Code', 'JetBrains Mono', Consolas, 'Courier New', monospace",
       fontSize,
@@ -292,7 +348,7 @@ export function TerminalPane({
     term.loadAddon(searchAddon);
     term.loadAddon(webLinksAddon);
     term.open(container);
-    fitAddon.fit();
+
     term.attachCustomKeyEventHandler((e) => {
       const key = e.key.toLowerCase();
       if ((e.ctrlKey || e.metaKey) && key === "k") {
@@ -315,7 +371,7 @@ export function TerminalPane({
         return true;
       }
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && key === "v") {
-        // Let the browser's native paste event fire so onContainerPaste handles plain text paste
+        // Let native paste event fire so onContainerPaste routes through term.paste() + multi-line guard
         return false;
       }
       if (e.shiftKey && !e.ctrlKey && !e.altKey && e.key === "Insert") {
@@ -340,11 +396,10 @@ export function TerminalPane({
 
     const onContainerPaste = (e: ClipboardEvent) => {
       const text = e.clipboardData?.getData("text/plain");
-      if (text && /[\r\n]/.test(text)) {
-        e.preventDefault();
-        e.stopPropagation();
-        setPendingPaste(text);
-      }
+      if (!text) return;
+      e.preventDefault();
+      e.stopPropagation();
+      handlePasteText(text);
     };
     container.addEventListener("paste", onContainerPaste, true);
 
@@ -352,7 +407,7 @@ export function TerminalPane({
     fitRef.current = fitAddon;
     searchRef.current = searchAddon;
 
-    const disposable = term.onData((data) => {
+    const dataDisposable = term.onData((data) => {
       if (broadcastRef.current) {
         onBroadcastRef.current(data);
         return;
@@ -363,6 +418,13 @@ export function TerminalPane({
         void writeLocalShell(sid, data);
       } else {
         void writeSsh(sid, data);
+      }
+    });
+
+    const titleDisposable = term.onTitleChange((title) => {
+      const trimmed = title.trim();
+      if (trimmed) {
+        onTitleChangeRef.current?.(tabId, trimmed);
       }
     });
 
@@ -378,47 +440,55 @@ export function TerminalPane({
     });
 
     const observer = new ResizeObserver(() => {
-      fitAddon.fit();
-      const sid = sessionIdRef.current;
-      if (!sid) return;
-      if (kindRef.current === "local") {
-        void resizeLocalShell(sid, term.cols, term.rows);
-      } else {
-        void resizeSsh(sid, term.cols, term.rows);
-      }
+      if (!activeRef.current) return;
+      scheduleFit(false);
     });
     observer.observe(container);
 
+    let disposed = false;
+    if (typeof document !== "undefined" && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (!disposed) scheduleFit(false);
+      });
+    }
+
+    scheduleFit(false);
+
     return () => {
+      disposed = true;
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
       container.removeEventListener("paste", onContainerPaste, true);
       observer.disconnect();
+      titleDisposable.dispose();
       osc7Disposable.dispose();
       osc633Disposable.dispose();
-      disposable.dispose();
+      dataDisposable.dispose();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
       searchRef.current = null;
+      lastSentSizeRef.current = null;
     };
-  }, []);
+  }, [copySelection, handlePasteText, pasteFromClipboard, scheduleFit, tabId]);
 
   useEffect(() => {
-    if (!termRef.current || !fitRef.current) return;
+    lastSentSizeRef.current = null;
+    if (sessionId && active) {
+      scheduleFit(true);
+    }
+  }, [sessionId, sessionKind, active, scheduleFit]);
+
+  useEffect(() => {
+    if (!termRef.current) return;
     termRef.current.options.fontSize = fontSize;
     termRef.current.options.theme = TERMINAL_THEMES[terminalTheme];
-    fitRef.current.fit();
-    if (sessionId) {
-      if (sessionKind === "local") {
-        void resizeLocalShell(
-          sessionId,
-          termRef.current.cols,
-          termRef.current.rows
-        );
-      } else {
-        void resizeSsh(sessionId, termRef.current.cols, termRef.current.rows);
-      }
+    if (active) {
+      scheduleFit(false);
     }
-  }, [fontSize, terminalTheme, sessionId, sessionKind]);
+  }, [fontSize, terminalTheme, active, scheduleFit]);
 
   useEffect(() => {
     return registerSearch(tabId, {
@@ -446,6 +516,15 @@ export function TerminalPane({
   }, [tabId, registerLogReader]);
 
   useEffect(() => {
+    if (!registerSizeGetter) return;
+    return registerSizeGetter(tabId, () => {
+      const term = termRef.current;
+      if (!term || term.cols < 2 || term.rows < 2) return null;
+      return { cols: term.cols, rows: term.rows };
+    });
+  }, [tabId, registerSizeGetter]);
+
+  useEffect(() => {
     if (!sessionId) return;
     return registerWriter(sessionId, (dataB64: string) => {
       termRef.current?.write(decodeBase64ToBytes(dataB64));
@@ -453,26 +532,11 @@ export function TerminalPane({
   }, [sessionId, registerWriter]);
 
   useEffect(() => {
-    if (active && fitRef.current && termRef.current) {
-      fitRef.current.fit();
-      termRef.current.focus();
-      if (sessionId) {
-        if (sessionKind === "local") {
-          void resizeLocalShell(
-            sessionId,
-            termRef.current.cols,
-            termRef.current.rows
-          );
-        } else {
-          void resizeSsh(
-            sessionId,
-            termRef.current.cols,
-            termRef.current.rows
-          );
-        }
-      }
+    if (active && focused) {
+      scheduleFit(false);
+      termRef.current?.focus();
     }
-  }, [active, sessionId, sessionKind]);
+  }, [active, focused, scheduleFit]);
 
   const pendingLineCount = pendingPaste
     ? pendingPaste.split(/\r?\n/).length
@@ -482,16 +546,27 @@ export function TerminalPane({
     <>
       <div
         ref={hostRef}
-        className="w-full h-full min-w-0 min-h-0"
+        className={`w-full h-full min-w-0 min-h-0 rounded-sm ${
+          showFocusRing && focused ? "ring-1 ring-primary/60" : ""
+        }`}
         style={{
           ...wrapperStyle,
           display: active ? "block" : "none",
         }}
+        onMouseDown={() => onActivatePane?.(tabId)}
         onContextMenu={(e) => {
           e.preventDefault();
+          onActivatePane?.(tabId);
+          const pos = clampContextMenuPosition(
+            e.clientX,
+            e.clientY,
+            CONTEXT_MENU_WIDTH,
+            CONTEXT_MENU_HEIGHT,
+            window.innerWidth,
+            window.innerHeight
+          );
           setContextMenu({
-            x: e.clientX,
-            y: e.clientY,
+            ...pos,
             hasSelection: termRef.current?.hasSelection() ?? false,
           });
         }}
@@ -516,9 +591,10 @@ export function TerminalPane({
             <Button
               onClick={() => {
                 if (pendingPaste) {
-                  sendTextToSession(pendingPaste);
+                  pasteIntoTerminal(pendingPaste);
                 }
                 setPendingPaste(null);
+                termRef.current?.focus();
               }}
             >
               Paste
@@ -565,14 +641,16 @@ export function TerminalPane({
       </Dialog>
       {contextMenu && (
         <div
-          className="fixed z-50 min-w-36 rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
-          style={{ left: contextMenu.x, top: contextMenu.y }}
+          role="menu"
+          className="fixed z-50 w-44 rounded-lg bg-popover p-1 text-popover-foreground shadow-md ring-1 ring-foreground/10"
+          style={{ left: contextMenu.left, top: contextMenu.top }}
           onClick={(e) => e.stopPropagation()}
         >
           <button
             type="button"
+            role="menuitem"
             disabled={!contextMenu.hasSelection}
-            className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
+            className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground disabled:pointer-events-none disabled:opacity-50"
             onClick={() => {
               setContextMenu(null);
               void copySelection();
@@ -580,11 +658,12 @@ export function TerminalPane({
             }}
           >
             <span>Copy</span>
-            <span className="ml-4 text-[10px] text-muted-foreground">Ctrl+C</span>
+            <span className="text-[10px] text-muted-foreground">Ctrl+C</span>
           </button>
           <button
             type="button"
-            className="flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+            role="menuitem"
+            className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
             onClick={() => {
               setContextMenu(null);
               void pasteFromClipboard();
@@ -592,7 +671,44 @@ export function TerminalPane({
             }}
           >
             <span>Paste</span>
-            <span className="ml-4 text-[10px] text-muted-foreground">Ctrl+V</span>
+            <span className="text-[10px] text-muted-foreground">Ctrl+V</span>
+          </button>
+          <div className="-mx-1 my-1 h-px bg-border" />
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+            onClick={() => {
+              setContextMenu(null);
+              termRef.current?.selectAll();
+              termRef.current?.focus();
+            }}
+          >
+            <span>Select All</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+            onClick={() => {
+              setContextMenu(null);
+              termRef.current?.clear();
+              termRef.current?.focus();
+            }}
+          >
+            <span>Clear Scrollback</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs hover:bg-accent hover:text-accent-foreground"
+            onClick={() => {
+              setContextMenu(null);
+              termRef.current?.reset();
+              termRef.current?.focus();
+            }}
+          >
+            <span>Reset Terminal</span>
           </button>
         </div>
       )}

@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased - Terminal & Local Shell Rebuild
+- **Rebuilt Local Shell PTY Backend (`local_shell.rs`)**: Replaced global-mutex writes with per-session writer channels and master locks, added clean `ChildKiller` termination on tab close, configured `TERM=xterm-256color`, `COLORTERM=truecolor`, default user home `cwd`, Unix `$SHELL` detection + login flags, 4ms/32KB output coalescing, and exit code/signal reporting.
+- **Unified Terminal Events & SSH PTY Hardening (`ssh.rs`, `services/ssh.ts`)**: Switched both local and SSH sessions to `terminal-data`/`terminal-status` events carrying `kind` (`local`/`ssh`) and `exitCode`, enabled `want_reply: true` for SSH `request_pty`/`request_shell`, added `ExitStatus`/`ExitSignal` handling, added 4ms/32KB SSH output coalescing, and normalized startup/snippet commands to `\r` for raw PTY Enter.
+- **Frontend Terminal Core Rebuild (`TerminalPane.tsx`, `TerminalView.tsx`, `terminalUtils.ts`, `App.tsx`)**: Added pre-mount FIFO output buffering so startup banners/prompts are never dropped, skipped `ResizeObserver` fitting on hidden panes with rAF coalescing and deduplicated resize IPC, switched pastes to `term.paste()` for bracketed paste compatibility, raised scrollback to `10000`, added `OSC 0`/`OSC 2` dynamic titles, added viewport-clamped context menu actions (`Select All`, `Clear Scrollback`, `Reset Terminal`), added local shell `Restart` and exit code badges/banners, preserved `shellId` on workspace restore, and stabilized split-pane focus/secondary selection.
+- **Verification & CI**: Added `terminalUtils.test.ts` unit tests and `.github/workflows/build.yml` to verify frontend builds and Rust `cargo test --lib` on Windows and Linux.
+
 ## 0.5.0 - Terminal SFTP Drawer, OSC 7/633 Follow, Workspace Restore & Resizable Splits
 - **Quick-Open SFTP Side Panel**: Added a toggleable `SFTP` side drawer inside the SSH terminal view (`TerminalSftpDrawer`) supporting directory navigation, upload, download, new folder, and in-app text editing.
 - **SFTP Follow Terminal Path (`OSC 7` / `OSC 633`)**: Added `OSC 7` and `OSC 633` working-directory parsing in `TerminalPane` so the SFTP side drawer automatically follows `cd` commands when `Follow Terminal` is active.

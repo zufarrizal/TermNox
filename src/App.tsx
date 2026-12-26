@@ -58,7 +58,13 @@ import {
   type SnippetVarSpec,
 } from "@/features/snippets/SnippetVarsModal";
 import { HostKeyModal } from "@/features/terminal/HostKeyModal";
+import type { TerminalSize } from "@/features/terminal/TerminalPane";
 import { TerminalView } from "@/features/terminal/TerminalView";
+import {
+  createOutputBuffer,
+  formatCommandInput,
+  formatExitMessage,
+} from "@/features/terminal/terminalUtils";
 import { TunnelsView } from "@/features/tunnels/TunnelsView";
 import { VaultLockModal } from "@/features/vault/VaultLockModal";
 import {
@@ -72,8 +78,8 @@ import {
   connectLocalShell,
   connectSsh,
   onHostKeyPrompt,
-  onSshData,
-  onSshStatus,
+  onTerminalData,
+  onTerminalStatus,
   respondHostKeyPrompt,
   writeLocalShell,
   writeSsh,
@@ -192,14 +198,11 @@ function TermNoxShell() {
   const [commandOpen, setCommandOpen] = useState(false);
   const [hostKeyPrompt, setHostKeyPrompt] =
     useState<HostKeyPromptPayload | null>(null);
-  const writersRef = useRef<Map<string, (dataB64: string) => void>>(new Map());
+  const outputBufferRef = useRef(createOutputBuffer());
 
   const registerWriter = useCallback(
     (sessionId: string, writer: (dataB64: string) => void) => {
-      writersRef.current.set(sessionId, writer);
-      return () => {
-        writersRef.current.delete(sessionId);
-      };
+      return outputBufferRef.current.register(sessionId, writer);
     },
     []
   );
@@ -250,6 +253,7 @@ function TermNoxShell() {
   }, [checkVaultAndLoad]);
 
   const handleLockVault = useCallback(async () => {
+    outputBufferRef.current.clearAll();
     setTabs((prev) => {
       for (const tab of prev) {
         if (tab.sessionId) {
@@ -280,6 +284,7 @@ function TermNoxShell() {
     const savedTabs = tabs.map((t) => ({
       kind: t.kind,
       hostId: t.hostId,
+      shellId: t.shellId,
       label: t.label,
       endpoint: t.endpoint,
     }));
@@ -360,12 +365,12 @@ function TermNoxShell() {
   }, []);
 
   useEffect(() => {
-    const unlistenDataPromise = onSshData((payload) => {
-      const writer = writersRef.current.get(payload.sessionId);
-      writer?.(payload.dataB64);
+    const unlistenDataPromise = onTerminalData((payload) => {
+      outputBufferRef.current.push(payload.sessionId, payload.dataB64);
     });
 
-    const unlistenStatusPromise = onSshStatus((payload) => {
+    const unlistenStatusPromise = onTerminalStatus((payload) => {
+      const kindLabel = payload.kind === "local" ? "Local shell" : "SSH session";
       setTabs((prev) =>
         prev.map((tab) =>
           tab.sessionId === payload.sessionId
@@ -373,16 +378,19 @@ function TermNoxShell() {
                 ...tab,
                 status: payload.status,
                 errorMessage: payload.message,
+                exitCode: payload.exitCode,
               }
             : tab
         )
       );
       if (payload.status === "connected") {
-        toast.success("SSH session connected.");
+        toast.success(`${kindLabel} connected.`);
       } else if (payload.status === "error") {
-        toast.error(payload.message || "SSH connection failed.");
+        toast.error(payload.message || `${kindLabel} connection failed.`);
       } else if (payload.status === "closed") {
-        toast.info("SSH session closed.");
+        toast.info(
+          formatExitMessage(payload.kind, payload.exitCode, payload.message)
+        );
       }
     });
 
@@ -454,10 +462,11 @@ function TermNoxShell() {
       return;
     }
     try {
+      const formatted = formatCommandInput(command);
       if (activeTab.kind === "local") {
-        await writeLocalShell(activeTab.sessionId, `${command}\r\n`);
+        await writeLocalShell(activeTab.sessionId, formatted);
       } else {
-        await writeSsh(activeTab.sessionId, `${command}\n`);
+        await writeSsh(activeTab.sessionId, formatted);
       }
       setActiveTabId(activeTab.tabId);
       setActiveView("terminal");
@@ -564,28 +573,53 @@ function TermNoxShell() {
     }
   };
 
-  const openLocalShell = async (shellId?: string, shellLabel?: string) => {
-    const tabId = `local-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-    setTabs((prev) => [
-      ...prev,
-      {
-        tabId,
-        sessionId: null,
-        kind: "local",
-        hostId: "",
-        label: shellLabel || "PowerShell",
-        endpoint: "local",
-        status: "connecting",
-      },
-    ]);
+  const openLocalShell = async (
+    shellId?: string,
+    shellLabel?: string,
+    size?: TerminalSize,
+    existingTabId?: string
+  ) => {
+    const tabId =
+      existingTabId ?? `local-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    setTabs((prev) => {
+      if (existingTabId) {
+        return prev.map((t) =>
+          t.tabId === existingTabId
+            ? {
+                ...t,
+                sessionId: null,
+                shellId: shellId ?? t.shellId,
+                status: "connecting",
+                errorMessage: undefined,
+                exitCode: null,
+              }
+            : t
+        );
+      }
+      return [
+        ...prev,
+        {
+          tabId,
+          sessionId: null,
+          kind: "local",
+          hostId: "",
+          shellId,
+          label: shellLabel || "Local Shell",
+          endpoint: "local",
+          status: "connecting",
+        },
+      ];
+    });
     setActiveTabId(tabId);
     setActiveView("terminal");
     try {
-      const sessionId = await connectLocalShell(100, 30, shellId);
+      const sessionId = await connectLocalShell(
+        size?.cols ?? 100,
+        size?.rows ?? 30,
+        shellId
+      );
       setTabs((prev) =>
-        prev.map((t) =>
-          t.tabId === tabId ? { ...t, sessionId, status: "connected" } : t
-        )
+        prev.map((t) => (t.tabId === tabId ? { ...t, sessionId } : t))
       );
     } catch (err) {
       const message = String(err);
@@ -609,7 +643,12 @@ function TermNoxShell() {
     if (!raw) return;
     try {
       const parsed = JSON.parse(raw) as {
-        tabs?: Array<{ kind: "ssh" | "local"; hostId: string; label: string }>;
+        tabs?: Array<{
+          kind: "ssh" | "local";
+          hostId: string;
+          shellId?: string;
+          label: string;
+        }>;
       };
       const saved = parsed.tabs ?? [];
       if (saved.length === 0) return;
@@ -617,7 +656,7 @@ function TermNoxShell() {
       let restoredCount = 0;
       for (const item of saved) {
         if (item.kind === "local") {
-          void openLocalShell(undefined, item.label);
+          void openLocalShell(item.shellId, item.label);
           restoredCount++;
         } else if (item.kind === "ssh") {
           const host = hosts.find((h) => h.id === item.hostId);
@@ -650,6 +689,7 @@ function TermNoxShell() {
   const handleCloseTab = (tabId: string) => {
     const target = tabs.find((t) => t.tabId === tabId);
     if (target?.sessionId) {
+      outputBufferRef.current.clear(target.sessionId);
       if (target.kind === "local") {
         void closeLocalShell(target.sessionId);
       } else {
@@ -667,13 +707,24 @@ function TermNoxShell() {
 
   const handleReconnectTab = (tabId: string) => {
     const target = tabs.find((t) => t.tabId === tabId);
-    const host = hosts.find((h) => h.id === target?.hostId);
+    if (!target) return;
+    if (target.kind === "local") {
+      void openLocalShell(target.shellId, target.label, undefined, tabId);
+      return;
+    }
+    const host = hosts.find((h) => h.id === target.hostId);
     if (host) {
       void openSessionForHost(host, tabId);
     } else {
       toast.error("Host no longer exists in vault.");
     }
   };
+
+  const handleUpdateTabTitle = useCallback((tabId: string, title: string) => {
+    setTabs((prev) =>
+      prev.map((t) => (t.tabId === tabId && t.title !== title ? { ...t, title } : t))
+    );
+  }, []);
 
   return (
     <SidebarProvider>
@@ -807,9 +858,10 @@ function TermNoxShell() {
               onSelectTab={setActiveTabId}
               onCloseTab={handleCloseTab}
               onReconnectTab={handleReconnectTab}
-              onOpenLocalShell={(shellId, label) =>
-                void openLocalShell(shellId, label)
+              onOpenLocalShell={(shellId, label, size) =>
+                void openLocalShell(shellId, label, size)
               }
+              onUpdateTabTitle={handleUpdateTabTitle}
               onBroadcastInput={handleBroadcastInput}
               registerWriter={registerWriter}
             />
