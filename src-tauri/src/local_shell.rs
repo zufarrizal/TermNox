@@ -371,11 +371,7 @@ pub fn connect_local_shell(
         }
 
         let (exit_code, message) = match child.wait() {
-            Ok(status) => {
-                let code = status.exit_code();
-                let sig = status.signal().map(|s| format!("Terminated by signal {s}"));
-                (Some(code), sig)
-            }
+            Ok(status) => (Some(status.exit_code()), None),
             Err(_) => (None, None),
         };
 
